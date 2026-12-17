@@ -123,7 +123,7 @@ const EMPTY_STATE = {
   startedAt: 0,
   durationSec: 0,
   prompt: '',
-  roster: [], // { name, token, joinedAt, lastSeen, done, doneAt }
+  roster: [], // { name, token, joinedAt, lastSeen, done, doneAt, doneRounds }
   used: [], // indices of prompts already played; survives New Game
 };
 
@@ -301,10 +301,13 @@ function upload(b) {
     return r.name === b.name && r.token === b.token;
   })[0];
   if (!me) return { ok: false, error: 'not in this game' };
-  if (!s0.round || Number(b.round) !== s0.round) return { ok: false, error: 'wrong round' };
-  if (me.done) return { ok: true, already: true, serverNow: Date.now() };
+  // Earlier rounds are accepted too: a phone that was asleep when time ran out
+  // sends its note when it wakes, which may be after the next round has started.
+  const round = Number(b.round);
+  if (!s0.round || !(round >= 1 && round <= s0.round)) return { ok: false, error: 'wrong round' };
+  const already = (me.doneRounds || []).indexOf(round) >= 0 || (round === s0.round && me.done);
+  if (already) return { ok: true, already: true, serverNow: Date.now() };
 
-  const round = s0.round;
   const stamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'HHmmss');
   const base = 'R' + ('0' + round).slice(-2) + '_' + fileName(me.name) + '_' + stamp;
   const folder = getFolder();
@@ -319,12 +322,15 @@ function upload(b) {
       return x.name === me.name && x.token === me.token;
     })[0];
     if (r) {
-      r.done = true;
-      r.doneAt = Date.now();
+      r.doneRounds = (r.doneRounds || []).concat([round]).slice(-100);
+      if (round === s.round) {
+        r.done = true;
+        r.doneAt = Date.now();
+      }
       setState(s);
     }
   });
-  return { ok: true, serverNow: Date.now(), filename: base + '.png', bytes: bytes.length };
+  return { ok: true, serverNow: Date.now(), filename: base + '.png', bytes: bytes.length, late: round !== s0.round };
 }
 
 /* ---------------------------------------------------------------------- host */

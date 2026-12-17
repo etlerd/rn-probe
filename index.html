@@ -217,7 +217,7 @@ const serverTime = () => Date.now() + clockOffset;
 
 /* ================================================================ state */
 let me = loadJson('rn_me');          // { name, token }
-let G = loadJson('rn_game');         // { round, hand, note, swapsUsed, submitted, uploaded, auto }
+let G = loadJson('rn_game');         // { round, prompt, hand, note, swapsUsed, submitted, uploaded, auto }
 let S = null;                        // latest server state
 let joined = false, submitting = false, lastBlob = null, screen = '';
 const ui = { tab: 'all', q: '', order: {}, swapMode: false, swapSel: new Set(), selNote: -1 };
@@ -454,31 +454,74 @@ function showDone(title, msg, canRetry) {
   }
   show('Done');
 }
+/** Draws a note and uploads it, retrying. Returns { ok, err, blob }; throws only if drawing fails. */
+async function uploadNote(who, round, prompt, note, auto, late, onBlob) {
+  const fonts = await ensureFonts();
+  const tiles = note.map((id) => TILES[id]);
+  const seed = fnv(who.token + ':note:' + round);
+  const res = renderNote(tiles, seed, 1920, 1080);
+  const blob = await toBlob(res.canvas);
+  if (onBlob) onBlob(blob);
+  const b64 = await blobToB64(blob);
+  const json = { app: 'ransom-notes', version: 1, round, prompt, player: who.name, submittedAt: new Date().toISOString(), auto: !!auto, late: !!late, canvas: { w: 1920, h: 1080 }, seed, scale: res.scale, fontsLoaded: fonts, words: res.placed };
+  let ok = false, err = '';
+  for (let i = 0; i < 4 && !ok; i++) {
+    try { await api('upload', { name: who.name, token: who.token, round, png: b64, json: JSON.stringify(json) }, true); ok = true; }
+    catch (e) { err = e.message; if (FATAL_UPLOAD.test(err)) break; await sleep(1500 * (i + 1)); }
+  }
+  return { ok, err, blob };
+}
+const FATAL_UPLOAD = /wrong round|not in this game|png too large/;
 async function submitNow(auto) {
   if (submitting || !G || G.submitted || !G.note.length) return;
-  submitting = true; G.auto = !!auto; const round = G.round, prompt = S ? S.prompt : '';
+  const g = G; // the round may change while this runs; write results to this round's state only
+  submitting = true; g.auto = !!auto;
+  const prompt = g.prompt || (S && S.round === g.round ? S.prompt : '');
   showDone('Sending your note…', '');
+  const mine = () => G === g;
   try {
-    const fonts = await ensureFonts();
-    const tiles = G.note.map((id) => TILES[id]);
-    const seed = fnv(me.token + ':note:' + round);
-    const res = renderNote(tiles, seed, 1920, 1080);
-    const blob = await toBlob(res.canvas); lastBlob = blob;
-    $('doneImg').src = URL.createObjectURL(blob); $('doneBox').hidden = false;
-    const b64 = await blobToB64(blob);
-    const json = { app: 'ransom-notes', version: 1, round, prompt, player: me.name, submittedAt: new Date().toISOString(), auto: !!auto, canvas: { w: 1920, h: 1080 }, seed, scale: res.scale, fontsLoaded: fonts, words: res.placed };
-    let ok = false, lastErr = '';
-    for (let i = 0; i < 4 && !ok; i++) {
-      try { await api('upload', { name: me.name, token: me.token, round, png: b64, json: JSON.stringify(json) }, true); ok = true; }
-      catch (e) { lastErr = e.message; if (/wrong round|not in this game/.test(lastErr)) break; await sleep(1500 * (i + 1)); }
-    }
-    G.submitted = true; G.uploaded = ok; saveG();
-    if (ok) showDone('Submitted', 'Waiting for the next round.');
-    else showDone('Upload did not go through', lastErr + '. Tap Retry upload, or save the image and send it to the host.', true);
+    const r = await uploadNote(me, g.round, prompt, g.note, auto, false, (blob) => {
+      if (!mine()) return;
+      lastBlob = blob; $('doneImg').src = URL.createObjectURL(blob); $('doneBox').hidden = false;
+    });
+    g.submitted = true; g.uploaded = r.ok;
+    if (!mine()) { if (!r.ok && !FATAL_UPLOAD.test(r.err)) queueLate(g, prompt); return; }
+    saveG();
+    if (r.ok) showDone('Submitted', 'Waiting for the next round.');
+    else showDone('Upload did not go through', r.err + '. Tap Retry upload, or save the image and send it to the host.', true);
   } catch (e) {
-    G.submitted = true; G.uploaded = false; saveG();
+    g.submitted = true; g.uploaded = false;
+    if (!mine()) return;
+    saveG();
     showDone('Something went wrong', e.message + '. Tap Retry upload.', true);
   } finally { submitting = false; }
+}
+
+/* A note from an earlier round that never reached the server (for example, the phone was asleep
+   when time ran out and the next round had started by the time it woke). It is kept on the phone
+   and uploaded in the background until the server takes it. */
+let LATE = loadJson('rn_late') || [];
+const saveLate = () => store.set('rn_late', JSON.stringify(LATE));
+function queueLate(g, prompt) {
+  if (!me || !g.note.length || LATE.some((x) => x.round === g.round && x.token === me.token)) return;
+  LATE.push({ name: me.name, token: me.token, round: g.round, prompt: prompt || g.prompt || '', note: g.note.slice(), auto: true, tries: 0 });
+  saveLate();
+}
+let flushing = false;
+async function flushLate() {
+  if (flushing || !LATE.length) return;
+  flushing = true;
+  try {
+    for (const item of LATE.slice()) {
+      let done = false;
+      try {
+        const r = await uploadNote(item, item.round, item.prompt, item.note, item.auto, true);
+        done = r.ok || FATAL_UPLOAD.test(r.err); // network trouble: keep it and try again later
+      } catch (e) { done = ++item.tries >= 5; } // the image itself could not be drawn
+      if (done) LATE = LATE.filter((x) => x !== item);
+      saveLate();
+    }
+  } finally { flushing = false; }
 }
 
 /* ================================================================== loop */
@@ -496,7 +539,9 @@ async function doJoin() {
   }
 }
 function newRound() {
-  G = { round: S.round, hand: dealHand(me.token, S.round), note: [], swapsUsed: 0, submitted: false, uploaded: false, auto: false };
+  // keep an unsent note from the earlier round so it can still be uploaded
+  if (G && G.round < S.round && G.note.length && !(G.submitted && G.uploaded)) queueLate(G, G.prompt);
+  G = { round: S.round, prompt: S.prompt, hand: dealHand(me.token, S.round), note: [], swapsUsed: 0, submitted: false, uploaded: false, auto: false };
   ui.tab = 'all'; ui.q = ''; ui.order = {}; ui.swapMode = false; ui.swapSel.clear(); ui.selNote = -1; $('q').value = '';
   lastBlob = null; $('doneBox').hidden = true; saveG(); screen = '';
 }
@@ -511,13 +556,14 @@ async function pollOnce() {
     $('joinMsg').textContent = 'The host reset the game or removed you. Enter your name to rejoin.';
     show('Join'); return;
   }
-  if (S.round > 0 && (!G || G.round !== S.round)) newRound();
+  // while the earlier round's note is still uploading, wait; the next poll starts the new round
+  if (S.round > 0 && (!G || G.round !== S.round) && !submitting) newRound();
   if (screen === 'Play') renderPlay();
 }
 async function pollLoop() {
   for (;;) {
     if (me && CFG && !document.hidden) {
-      try { if (!joined) await doJoin(); await pollOnce(); setBanner(''); }
+      try { if (!joined) await doJoin(); await pollOnce(); setBanner(''); flushLate(); }
       catch (e) { if (me) setBanner('Connection trouble: ' + e.message + '. Retrying…'); }
     }
     await sleep(POLL_MS);
