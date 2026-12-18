@@ -67,6 +67,8 @@
   #brand .l { display:inline-block; padding:.16em .17em; margin:0 .02em; border:1px solid rgba(0,0,0,.25); box-shadow:0 2px 5px rgba(0,0,0,.35); color:#111; }
   #brand .l.dark { color:#fff; }
   @media (prefers-color-scheme: dark) { #brand .l.dark { border-color:rgba(255,255,255,.4); } }
+  #modal input { margin-top:10px; }
+  .linkbtn { border:0; background:none; padding:0 0 0 6px; color:var(--accent); text-decoration:underline; cursor:pointer; }
   #modal .row button.go { background:var(--accent); color:#fff; border-color:var(--accent); }
 </style>
 </head>
@@ -115,6 +117,7 @@
     <p id="doneMsg" class="muted"></p>
     <div class="checker" id="doneBox" hidden><img id="doneImg" alt="Your note"></div>
     <div id="doneBtns"></div>
+    <p id="doneWho" class="muted"></p>
   </section>
 </main>
 <div id="footer" hidden><button id="doneBtn" class="big">Done</button></div>
@@ -253,13 +256,44 @@ function show(name) {
 }
 function showWait(title, msg) {
   $('waitTitle').textContent = title; $('waitMsg').textContent = msg;
-  $('who').textContent = me ? 'You are ' + me.name + (S ? ' (' + S.roster.length + ' in the game)' : '') : '';
+  const who = me ? 'You are ' + me.name + (S ? ' (' + S.roster.length + ' in the game)' : '') + '.' : '';
+  if ($('who').dataset.who !== who + joined) { // rebuild only when it changes: this runs 4 times a second
+    $('who').dataset.who = who + joined; $('who').textContent = who;
+    if (me && joined) { const b = document.createElement('button'); b.className = 'linkbtn'; b.textContent = 'Change name'; b.onclick = changeName; $('who').appendChild(b); }
+  }
   show('Wait');
 }
+/* Rename: the server keeps the player's notes and status under the new name. */
+let oldName = '', oldNameUntil = 0; // a poll already in flight may still list the old name
+async function changeName() {
+  if (!me || !joined) return;
+  const box = $('mMsg'); box.textContent = 'Everyone will see your new name.';
+  const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = 16; inp.value = me.name;
+  inp.autocomplete = 'off'; inp.setAttribute('autocapitalize', 'words'); box.appendChild(inp);
+  const err = document.createElement('p'); err.className = 'err'; box.appendChild(err);
+  setTimeout(() => { inp.focus(); inp.select(); }, 50);
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('mYes').click(); });
+  for (;;) {
+    const ok = await confirmDialog('Change your name', null, 'Save', 'Cancel', true);
+    if (!ok) return;
+    const name = inp.value.replace(/\s+/g, ' ').trim();
+    if (!name || name === me.name) return;
+    try {
+      const r = await api('rename', { token: me.token, newName: name }, true);
+      oldName = me.name; oldNameUntil = Date.now() + 30000;
+      me.name = r.name || name; saveMe(); $('nameIn').value = me.name; $('who').dataset.who = '';
+      if (screen === 'Wait') showWait($('waitTitle').textContent, $('waitMsg').textContent);
+      if (screen === 'Done') renderDoneName();
+      return;
+    } catch (e) {
+      err.textContent = /taken/.test(e.message) ? 'That name is taken. Try another.' : 'Could not change your name: ' + e.message;
+    }
+  }
+}
 function setBanner(t) { $('banner').hidden = !t; $('banner').textContent = t; }
-function confirmDialog(title, msg, yes, no) {
+function confirmDialog(title, msg, yes, no, keepMsg) {
   return new Promise((res) => {
-    $('mTitle').textContent = title; $('mMsg').textContent = msg;
+    $('mTitle').textContent = title; if (!keepMsg) $('mMsg').textContent = msg;
     $('mYes').textContent = yes || 'OK'; $('mNo').textContent = no || 'Cancel';
     $('modal').hidden = false;
     const done = (v) => { $('modal').hidden = true; $('mYes').onclick = null; $('mNo').onclick = null; res(v); };
@@ -476,7 +510,12 @@ function showDone(title, msg, canRetry) {
     b.onclick = () => { G.submitted = false; saveG(); submitNow(G.auto); };
     btns.appendChild(b);
   }
+  renderDoneName();
   show('Done');
+}
+function renderDoneName() {
+  const p = $('doneWho'); p.textContent = me ? 'You are ' + me.name + '.' : '';
+  if (me && joined) { const b = document.createElement('button'); b.className = 'linkbtn'; b.textContent = 'Change name'; b.onclick = changeName; p.appendChild(b); }
 }
 /** Draws a note and uploads it, retrying. Returns { ok, err, blob }; throws only if drawing fails. */
 async function uploadNote(who, round, prompt, note, auto, late, onBlob) {
@@ -574,7 +613,8 @@ async function pollOnce() {
   const r = await api('poll');
   noteClock(t0, Date.now(), r.serverNow);
   S = r.state;
-  if (joined && me && !S.roster.some((p) => p.name.toLowerCase() === me.name.toLowerCase())) {
+  const listed = (n) => S.roster.some((p) => p.name.toLowerCase() === n.toLowerCase());
+  if (joined && me && !listed(me.name) && !(oldName && Date.now() < oldNameUntil && listed(oldName))) {
     // host started a new game or removed this player: require an explicit rejoin
     me = null; joined = false; G = null; store.del('rn_me'); store.del('rn_game'); screen = '';
     $('joinMsg').textContent = 'The host reset the game or removed you. Enter your name to rejoin.';

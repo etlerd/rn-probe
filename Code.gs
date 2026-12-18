@@ -170,6 +170,8 @@ function doPost(e) {
         return out(join(b));
       case 'upload':
         return out(upload(b));
+      case 'rename':
+        return out(rename(b));
       case 'start':
       case 'end':
       case 'newgame':
@@ -287,6 +289,29 @@ function join(b) {
   });
 }
 
+/** A player changes their own name. Their notes and submitted status stay with them. */
+function rename(b) {
+  const name = cleanName(b.newName);
+  const token = String(b.token || '');
+  if (!name) return { ok: false, error: 'name required' };
+  if (!token) return { ok: false, error: 'not in this game' };
+  return withLock(function () {
+    const s = getState();
+    const me = s.roster.filter(function (r) {
+      return r.token === token;
+    })[0];
+    if (!me) return { ok: false, error: 'not in this game' };
+    const taken = s.roster.some(function (r) {
+      return r !== me && r.name.toLowerCase() === name.toLowerCase();
+    });
+    if (taken) return { ok: false, error: 'name taken' };
+    me.name = name;
+    me.lastSeen = Date.now();
+    setState(s);
+    return { ok: true, serverNow: Date.now(), name: name };
+  });
+}
+
 function getFolder() {
   const id = PropertiesService.getScriptProperties().getProperty('folderId');
   if (!id) throw new Error('Run setup() once in the Apps Script editor first');
@@ -298,7 +323,7 @@ function upload(b) {
   if (b.png.length > MAX_PNG_BASE64) return { ok: false, error: 'png too large' };
   const s0 = getState();
   const me = s0.roster.filter(function (r) {
-    return r.name === b.name && r.token === b.token;
+    return r.token === b.token; // the token is secret; the name may have changed since
   })[0];
   if (!me) return { ok: false, error: 'not in this game' };
   // Earlier rounds are accepted too: a phone that was asleep when time ran out
@@ -319,7 +344,7 @@ function upload(b) {
   withLock(function () {
     const s = getState();
     const r = s.roster.filter(function (x) {
-      return x.name === me.name && x.token === me.token;
+      return x.token === me.token;
     })[0];
     if (r) {
       r.doneRounds = (r.doneRounds || []).concat([round]).slice(-100);
