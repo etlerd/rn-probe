@@ -61,14 +61,20 @@
   #modal h2 { margin:0 0 6px; font-size:20px; }
   #modal .row { display:flex; gap:10px; margin-top:14px; }
   #modal .row button { flex:1; padding:13px; font-weight:700; border-radius:10px; border:1px solid var(--line); background:var(--card); }
+  /* title, cut out letter by letter in the same style as the words in a finished note */
+  #brand { display:flex; flex-wrap:wrap; justify-content:center; column-gap:.55em; row-gap:.15em; margin:18px auto 6px; padding:0 12px; font-size:clamp(26px, 8.5vw, 46px); line-height:1; }
+  #brand .w { display:flex; align-items:center; white-space:nowrap; }
+  #brand .l { display:inline-block; padding:.16em .17em; margin:0 .02em; border:1px solid rgba(0,0,0,.25); box-shadow:0 2px 5px rgba(0,0,0,.35); color:#111; }
+  #brand .l.dark { color:#fff; }
+  @media (prefers-color-scheme: dark) { #brand .l.dark { border-color:rgba(255,255,255,.4); } }
   #modal .row button.go { background:var(--accent); color:#fff; border-color:var(--accent); }
 </style>
 </head>
 <body>
 <div id="banner" hidden></div>
 <main>
+  <div id="brand" role="img" aria-label="Anonymous Notes"></div>
   <section id="sJoin" class="pad" hidden>
-    <h1>Ransom Notes</h1>
     <p class="muted">Pick a name the group will recognize.</p>
     <input id="nameIn" type="text" maxlength="16" placeholder="Your name" autocomplete="off" autocapitalize="words">
     <p id="joinMsg" class="err"></p>
@@ -242,6 +248,7 @@ function show(name) {
   screen = name;
   ['sJoin', 'sWait', 'sPlay', 'sDone'].forEach((id) => { $(id).hidden = id !== 's' + name; });
   $('footer').hidden = name !== 'Play';
+  $('brand').hidden = name === 'Play'; // the play screen needs all its room for the words
   window.scrollTo(0, 0);
 }
 function showWait(title, msg) {
@@ -435,6 +442,23 @@ function renderNote(tiles, seed, W, H) {
   });
   return { canvas, placed, scale: used };
 }
+/** The page title, drawn with renderNote's choices: font, size, tilt, paper scrap and drop, one letter at a time. */
+function buildBrand(text) {
+  const box = $('brand'), r = mulberry(fnv('brand:' + text));
+  text.split(' ').forEach((word) => {
+    const w = document.createElement('span'); w.className = 'w'; w.setAttribute('aria-hidden', 'true');
+    for (const ch of word) {
+      const st = { fam: Math.floor(r() * FONT_FAMS.length), sz: 0.8 + r() * 0.5, rot: (r() - 0.5) * 0.14, bg: Math.floor(r() * SCRAPS.length), dy: (r() - 0.5) * 0.25 };
+      const l = document.createElement('span'); l.className = 'l' + (SCRAPS[st.bg] === '#222222' ? ' dark' : ''); l.textContent = ch;
+      const spec = FONT_SPECS[st.fam].replace('32px', (st.sz).toFixed(2) + 'em');
+      l.style.font = spec + ', Georgia, serif';
+      l.style.background = SCRAPS[st.bg];
+      l.style.transform = 'translateY(' + (st.dy * 0.6).toFixed(3) + 'em) rotate(' + st.rot.toFixed(3) + 'rad)';
+      w.appendChild(l);
+    }
+    box.appendChild(w);
+  });
+}
 const toBlob = (c) => new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('image creation failed'))), 'image/png'));
 const blobToB64 = (b) => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1]); fr.onerror = () => rej(new Error('could not read image')); fr.readAsDataURL(b); });
 
@@ -618,6 +642,7 @@ $('doneBtn').onclick = async () => {
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden && me && CFG) pollOnce().catch(() => {}); });
 
+buildBrand('Anonymous Notes'); ensureFonts().catch(() => {});
 CFG = loadCfg();
 if (!CFG) { $('waitTitle').textContent = 'Link needed'; $('waitMsg').textContent = 'Open the link the host shared. It carries the game settings.'; show('Wait'); }
 else { if (me) $('nameIn').value = me.name; setInterval(tick, 250); pollLoop(); }
